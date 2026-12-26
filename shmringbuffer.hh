@@ -2,8 +2,10 @@
 #define __SHMRINGBUFFER_HH__
 
 #include <string>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <unistd.h>
 #include <assert.h>
 #include <pthread.h>
@@ -126,9 +128,8 @@ private:
     
         void read_unlock() {
             _mtx.lock();
-            _nread--;
-            if (_nwrite_waiters)
-                _wcond.broadcast();
+            if (--_nread == 0 && _nwrite_waiters)
+                _wcond.signal();
             _mtx.unlock();
         }
     
@@ -141,14 +142,14 @@ private:
                 _nwrite_waiters--;
             }
             _nwrite++;
-            _mtx.unlock();
+            // Keep _mtx held across the writer critical section to avoid
+            // a redundant unlock/lock pair in write_unlock().
         }
     
         void write_unlock() {
-            _mtx.lock();
             _nwrite--;
             if (_nwrite_waiters)
-                _wcond.broadcast();
+                _wcond.signal();
             else if (_nread_waiters)
                 _rcond.broadcast();
             _mtx.unlock();
@@ -178,6 +179,11 @@ private:
     // template <class In> ...
     ShmRingBuffer(const ShmRingBuffer<T> &);
     ShmRingBuffer<T>& operator=(const ShmRingBuffer<T>&);
+
+    static inline int next_index(int idx, size_t cap) {
+        size_t next = static_cast<size_t>(idx) + 1;
+        return static_cast<int>(next == cap ? 0 : next);
+    }
 
     bool init(size_t cap, bool master, const char * path);
 };
@@ -277,10 +283,13 @@ ShmRingBuffer<T>::push_back(const T& e)
     assert(_v != NULL);
 
     _lock->write_lock();
-    memcpy(_v + _hdr->_end, &e, sizeof(e));
-    _hdr->_end = (_hdr->_end + 1) % _hdr->_capacity; // make sure index is in range [0..._capacity)
-    if (_hdr->_end == _hdr->_begin) // buffer is full, advance begin index, too
-        _hdr->_begin = (_hdr->_begin + 1) % _hdr->_capacity;
+    const size_t cap = _hdr->_capacity;
+    int end = _hdr->_end;
+    memcpy(_v + end, &e, sizeof(e));
+    end = next_index(end, cap); // make sure index is in range [0..._capacity)
+    _hdr->_end = end;
+    if (end == _hdr->_begin) // buffer is full, advance begin index, too
+        _hdr->_begin = next_index(end, cap);
     _lock->write_unlock();
 }
 
@@ -292,9 +301,10 @@ ShmRingBuffer<T>::dump_front()
 
     T ret;
     _lock->write_lock();
-    if (_hdr->_begin != _hdr->_end) {
-        ret = *(_v + _hdr->_begin);
-        _hdr->_begin = (_hdr->_begin + 1) % _hdr->_capacity;
+    const int begin = _hdr->_begin;
+    if (begin != _hdr->_end) {
+        ret = *(_v + begin);
+        _hdr->_begin = next_index(begin, _hdr->_capacity);
     }
     _lock->write_unlock();
     return ret;
@@ -307,13 +317,22 @@ ShmRingBuffer<T>::unparse() const {
 
     string ret;
     _lock->read_lock();
-    if (_hdr->_begin == _hdr->_end) {
+    const int begin = _hdr->_begin;
+    const int end = _hdr->_end;
+    if (begin == end) {
         _lock->read_unlock();
-        return string();
+        return ret;
     }
 
-    for (int i = _hdr->_begin; i != _hdr->_end; i = (i+1) % _hdr->_capacity) {
-        ret += string((_v + i)->unparse()) + "\n"; // Suppose T has a unparse() member function
+    const size_t cap = _hdr->_capacity;
+    const size_t count = (end >= begin)
+        ? static_cast<size_t>(end - begin)
+        : (cap - static_cast<size_t>(begin) + static_cast<size_t>(end));
+    ret.reserve(count * 32);
+
+    for (int i = begin; i != end; i = next_index(i, cap)) {
+        ret.append((_v + i)->unparse()); // Suppose T has a unparse() member function
+        ret.push_back('\n');
     }
     _lock->read_unlock();
     return ret;
